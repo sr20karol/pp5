@@ -1,75 +1,94 @@
 # Maszyna Stanów Agregatu Wypożyczenia (`Loan`)
 
-Dokument opisuje cykl życia agregatu **`Loan`** (*Wypożyczenie*) w kontekście wypożyczeń i rezerwacji systemu **LibraryHub**, wraz z niezmiennikami, scenariuszami *Given-When-Then* oraz zastosowaniem wzorca projektowego GoF.
+Dokument opisuje cykl życia agregatu **`Loan`** (*Wypożyczenie*) w kontekście wypożyczeń i rezerwacji systemu **LibraryHub**, wraz z katalogiem niezmienników biznesowych, scenariuszami testowymi *Given–When–Then* oraz zastosowaniem wzorca projektowego GoF.
 
 ## 1. Diagram maszyny stanów (`stateDiagram-v2`)
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Active : CreateLoan (Wydaj egzemplarz)
+    [*] --> Active : CreateLoan [egzemplarz dostępny, brak blokady czytelnika]
 
-    Active --> Extended : ExtendLoan (Przedłuż termin zwrotu)
-    Extended --> Extended : ExtendLoan (Kolejne przedłużenie, jeśli dozwolone)
+    Active --> Extended : ExtendLoan [brak rezerwacji innego czytelnika, limit przedłużeń nieprzekroczony]
+    Extended --> Extended : ExtendLoan [brak rezerwacji innego czytelnika, limit przedłużeń nieprzekroczony]
 
-    Active --> Overdue : MarkAsOverdue (Przekroczono termin zwrotu)
-    Extended --> Overdue : MarkAsOverdue (Przekroczono termin zwrotu)
+    Active --> Overdue : MarkAsOverdue [bieżąca data > DueDate]
+    Extended --> Overdue : MarkAsOverdue [bieżąca data > DueDate]
 
-    Active --> Returned : ReturnBook (Zwróć egzemplarz)
-    Extended --> Returned : ReturnBook (Zwróć egzemplarz)
-    Overdue --> Returned : ReturnBook (Zwróć egzemplarz po terminie)
+    Active --> Returned : ReturnBook [wypożyczenie aktywne]
+    Extended --> Returned : ReturnBook [wypożyczenie przedłużone]
+    Overdue --> Returned : ReturnBook [zwrot po terminie, naliczono karę]
 
-    Active --> Lost : ReportLost (Zgłoś zagubienie / niezwrot)
-    Extended --> Lost : ReportLost (Zgłoś zagubienie / niezwrot)
-    Overdue --> Lost : ReportLost (Zgłoś zagubienie / niezwrot)
+    Active --> Lost : ReportLost [zgłoszono zagubienie]
+    Extended --> Lost : ReportLost [zgłoszono zagubienie]
+    Overdue --> Lost : ReportLost [zgłoszono zagubienie lub przekroczono max czas]
 
     Returned --> [*]
     Lost --> [*]
+
+    note right of Overdue
+        Operacje zakazane:
+        - ExtendLoan (nie można przedłużyć przeterminowanego wypożyczenia)
+    end note
+
+    note right of Returned
+        Operacje zakazane:
+        - ExtendLoan (wypożyczenie zakończone)
+        - MarkAsOverdue (wypożyczenie zakończone)
+        - ReportLost (egzemplarz został już zwrócony)
+    end note
 ```
 
 ---
 
-## 2. Stany i przejścia (Transitions)
+## 2. Katalog niezmienników biznesowych
 
-| Stan źródłowy | Komenda / Zdarzenie wyzwalające | Warunek (Guard / Inwariant) | Stan docelowy | Zdarzenie domenowe |
-| :--- | :--- | :--- | :--- | :--- |
-| *(brak – utworzenie)* | `CreateLoan` | Egzemplarz jest dostępny, czytelnik ma aktywne konto, brak blokady i nie przekroczono limitu wypożyczeń | `Active` | `LoanIssued` (*Wydano wypożyczenie*) |
-| `Active` / `Extended` | `ExtendLoan` | Brak aktywnej rezerwacji innego czytelnika na ten egzemplarz, wypożyczenie nie jest przeterminowane i nie wykorzystano limitu przedłużeń (np. max 2) | `Extended` | `LoanExtended` (*Przedłużono termin zwrotu*) |
-| `Active` / `Extended` | `MarkAsOverdue` | Bieżąca data przekroczyła `DueDate` z obiektu `LoanPeriod` | `Overdue` | `LoanOverdue` (*Przekroczono termin zwrotu*) |
-| `Active` / `Extended` / `Overdue` | `ReturnBook` | Wypożyczenie nie zostało jeszcze zakończone (`Returned` / `Lost`) | `Returned` | `BookReturned` (*Zwrócono egzemplarz*) |
-| `Active` / `Extended` / `Overdue` | `ReportLost` | Egzemplarz nie został zwrócony w wymaganym czasie lub zgłoszono jego trwałe zagubienie | `Lost` | `BookReportedLost` (*Zgłoszono zagubienie egzemplarza*) |
-
----
-
-## 3. Twarde niezmienniki agregatu `Loan` (Invariants)
-
-1. **Spójność okresu wypożyczenia (`LoanPeriod`):** `DueDate` musi być zawsze późniejsze niż `StartDate`, a długość okresu nie może przekraczać dopuszczalnego limitu.
-2. **Zakaz modyfikacji zakończonego wypożyczenia:** Po przejściu w stan `Returned` lub `Lost` nie można już przedłużać wypożyczenia ani oznaczać go ponownie jako przeterminowane.
-3. **Zakaz przedłużania przeterminowanego wypożyczenia:** W stanie `Overdue` operacja `ExtendLoan` jest odrzucana – egzemplarz należy zwrócić i ewentualnie uregulować naliczoną karę.
-4. **Respektowanie rezerwacji:** Przedłużenie terminu zwrotu jest niedozwolone, jeśli na dany egzemplarz oczekuje inna ważna rezerwacja.
-5. **Silnie typowane identyfikatory:** Agregat operuje na `LoanId`, `BookCopyId` oraz `ReaderId` zamiast surowych typów `Guid` lub `int`.
+| Agregat | Dokładna reguła biznesowa (Inwariant) | Wyjątek domenowy |
+| :--- | :--- | :--- |
+| **`Loan`** | Nie można przedłużyć wypożyczenia, które znajduje się w stanie `Overdue` (przeterminowane) – czytelnik musi najpierw zwrócić egzemplarz. | `OverdueLoanCannotBeExtendedException` |
+| **`Loan`** | Nie można przedłużyć wypożyczenia, jeśli na dany egzemplarz oczekuje aktywna rezerwacja innego czytelnika lub wykorzystano maksymalny limit przedłużeń (2 razy). | `LoanExtensionNotAllowedException` |
+| **`Loan`** | Zakończone wypożyczenie (`Returned` lub `Lost`) jest niemodyfikowalne – każda próba zmiany jego stanu lub ponownego zwrotu musi zostać odrzucona. | `LoanAlreadyClosedException` |
+| **`Loan` / `Reader`** | Czytelnik z zablokowanym kontem (np. z powodu nieopłaconych kar) lub przekroczonym limitem aktywnych wypożyczeń (max 5) nie może wypożyczyć kolejnego egzemplarza. | `ReaderBorrowingBlockedException` |
+| **`BookCopy`** | Ten sam fizyczny egzemplarz nie może być jednocześnie przypisany do więcej niż jednego aktywnego wypożyczenia (`Active`, `Extended`, `Overdue`). | `BookCopyAlreadyBorrowedException` |
 
 ---
 
-## 4. Scenariusze testowe (Given – When – Then)
+## 3. Specyfikacja testowa TDD (Given – When – Then)
 
-### Scenariusz 1: Poprawne wydanie wypożyczenia (`Happy Path`)
-* **Given:** Egzemplarz `BookCopyId` ma status dostępnego, czytelnik `ReaderId` ma aktywne konto bez blokady i posiada 1 aktywne wypożyczenie (przy limicie 5).
-* **When:** Bibliotekarz wywołuje komendę `CreateLoan` z poprawnym `LoanPeriod`.
-* **Then:** Tworzony jest agregat `Loan` w stanie `Active` oraz emitowane jest zdarzenie `LoanIssued`.
+### Scenariusz 1 (Pozytywny): Wydanie nowego wypożyczenia
+* **Given:** Egzemplarz `BookCopyId` ma status dostępnego, czytelnik `ReaderId` nie ma blokady konta i posiada 2 aktywne wypożyczenia (limit wynosi 5).
+* **When:** Wywołana zostaje komenda `CreateLoan` z poprawnym okresem `LoanPeriod`.
+* **Then:** Agregat `Loan` zostaje utworzony w stanie `Active` oraz emitowane jest zdarzenie domenowe `LoanIssued`.
 
-### Scenariusz 2: Odrzucenie przedłużenia z powodu przetrzymania
-* **Given:** Istnieje wypożyczenie `LoanId` w stanie `Overdue` (minął termin zwrotu).
-* **When:** Czytelnik lub bibliotekarz próbuje wywołać `ExtendLoan`.
-* **Then:** Operacja zostaje odrzucona wyjątkiem domenowym, stan pozostaje `Overdue`, a zdarzenie `LoanExtended` nie powstaje.
+### Scenariusz 2 (Pozytywny): Przedłużenie aktywnego wypożyczenia
+* **Given:** Wypożyczenie `LoanId` jest w stanie `Active`, nie ma oczekujących rezerwacji innych czytelników na ten egzemplarz, a liczba dotychczasowych przedłużeń wynosi 0.
+* **When:** Wywołana zostaje komenda `ExtendLoan(7 dni)`.
+* **Then:** Agregat `Loan` przechodzi w stan `Extended`, `DueDate` w `LoanPeriod` przesuwa się o 7 dni oraz emitowane jest zdarzenie `LoanExtended`.
 
-### Scenariusz 3: Zwrot egzemplarza po terminie
-* **Given:** Wypożyczenie `LoanId` znajduje się w stanie `Overdue` z opóźnieniem 4 dni.
+### Scenariusz 3 (Negatywny): Próba przedłużenia przeterminowanego wypożyczenia
+* **Given:** Wypożyczenie `LoanId` znajduje się w stanie `Overdue` (minął termin zwrotu).
+* **When:** Czytelnik lub bibliotekarz wywołuje komendę `ExtendLoan(7 dni)`.
+* **Then:** Operacja zostaje odrzucona wyjątkiem `OverdueLoanCannotBeExtendedException`, stan pozostaje `Overdue`, a zdarzenie `LoanExtended` nie jest emitowane.
+
+### Scenariusz 4 (Negatywny): Próba ponownego zwrotu zakończonego wypożyczenia
+* **Given:** Wypożyczenie `LoanId` znajduje się już w stanie `Returned`.
 * **When:** Wywołana zostaje komenda `ReturnBook`.
-* **Then:** Agregat przechodzi w stan `Returned`, emitowane jest zdarzenie `BookReturned`, a polityka rozliczeń może uruchomić naliczenie kary za pomocą `PenaltyRate` i `Money`.
+* **Then:** Operacja zostaje odrzucona wyjątkiem `LoanAlreadyClosedException`, a stan agregatu nie ulega zmianie.
 
 ---
 
-## 5. Zastosowany wzorzec projektowy (GoF): **State** (Stan)
+## 4. Zastosowany wzorzec projektowy (GoF): **State** (Stan)
 
-* **Kontekst zastosowania:** Zachowanie operacji na wypożyczeniu (np. `Extend`, `Return`, `MarkOverdue`) zależy od bieżącego stanu cyklu życia (`Active`, `Extended`, `Overdue`, `Returned`, `Lost`).
-* **Korzyść w projekcie:** Zamiast rozbudowanych instrukcji `if / switch` sprawdzających status w wielu miejscach, reguły przejść i niedozwolone akcje dla danego etapu są odseparowane i czytelne, co ułatwia utrzymanie i pisanie testów jednostkowych w `xUnit`.
+* **Cel zastosowania:** Odseparowanie reguł biznesowych i dozwolonych przejść dla każdego etapu cyklu życia agregatu `Loan` (`Active`, `Extended`, `Overdue`, `Returned`, `Lost`) bez rozbudowanych instrukcji `if / switch`.
+* **Kontrakt interfejsu w C#:**
+
+```csharp
+public interface ILoanState
+{
+    LoanStatus Status { get; }
+
+    ILoanState Extend(Loan loan, int days, bool hasPendingReservation);
+    ILoanState MarkAsOverdue(Loan loan, DateTime currentDate);
+    ILoanState Return(Loan loan, DateTime returnDate);
+    ILoanState ReportLost(Loan loan);
+}
+```
